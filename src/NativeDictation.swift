@@ -360,7 +360,8 @@ private final class NativeAudioInput: @unchecked Sendable {
         return NativeDictationEngine(analyzer: analyzer, transcriber: transcriber, format: format)
     }
 
-    func start(onText: @escaping @MainActor (String) -> Void,
+    func start(inputDevice: UInt32? = nil,
+               onText: @escaping @MainActor (String) -> Void,
                onLevel: @escaping @MainActor (Float) -> Void,
                onError: (@MainActor (String) -> Void)? = nil) async throws {
         guard state == .ready else { throw NativeDictationError.invalidState }
@@ -368,6 +369,8 @@ private final class NativeAudioInput: @unchecked Sendable {
             throw NativeDictationError.microphonePermission
         }
         let engine = AVAudioEngine()
+        // Micrófono elegido por la app (p. ej. evitar unos auriculares Bluetooth) sin tocar el del sistema.
+        if let inputDevice { AudioDevices.use(inputDevice, in: engine) }
         let format = engine.inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw NativeDictationError.incompatibleAudio }
         do {
@@ -376,7 +379,10 @@ private final class NativeAudioInput: @unchecked Sendable {
             configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .recording else { return }
-                    self.fail("Ha cambiado el dispositivo de audio. Vuelve a mantener el atajo para continuar dictando.")
+                    // Se termina con lo reconocido hasta aquí en vez de descartarlo.
+                    let message = "El micrófono ha cambiado a mitad del dictado (por ejemplo, al conectar unos auriculares Bluetooth). Se conserva lo reconocido hasta ese momento."
+                    self.lastError = message
+                    self.errorCallback?(message)
                 }
             }
             guard let input else { throw NativeDictationError.incompatibleAudio }

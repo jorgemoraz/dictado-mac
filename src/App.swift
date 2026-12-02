@@ -112,6 +112,12 @@ private final class IndicatorPanel: NSPanel {
         didSet { UserDefaults.standard.set(polish, forKey: "correccionContextual") }
     }
     @Published var polishStatus = "La puntuación de macOS se inserta directamente."
+    /// «automatico», «sistema» o el UID de un micrófono concreto.
+    @Published var microphoneSelection = UserDefaults.standard.string(forKey: "microfono") ?? MicrophoneMode.automatic.rawValue {
+        didSet { UserDefaults.standard.set(microphoneSelection, forKey: "microfono"); refreshMicrophones() }
+    }
+    @Published var microphones: [MicrophoneCandidate] = []
+    @Published var microphoneStatus = ""
     @Published var questionsByIntonation = UserDefaults.standard.object(forKey: "preguntasPorEntonacion") as? Bool ?? true {
         didSet { UserDefaults.standard.set(questionsByIntonation, forKey: "preguntasPorEntonacion") }
     }
@@ -158,8 +164,36 @@ private final class IndicatorPanel: NSPanel {
         let hadAccess = accessibility
         accessibility = AXIsProcessTrusted()
         microphone = AVCaptureDevice.authorizationStatus(for: .audio)
+        refreshMicrophones()
         shortcut.refresh()
         if accessibility && !hadAccess { message = "Accesibilidad activada. Los atajos ya funcionan en otras apps." }
+    }
+    /// Micrófono que se usará en el próximo dictado, según el ajuste.
+    private func chosenMicrophone() -> (device: MicrophoneCandidate?, defaultDevice: MicrophoneCandidate?) {
+        let devices = AudioDevices.inputs()
+        let defaultID = AudioDevices.defaultInputID()
+        let mode: MicrophoneMode
+        var preferredUID: String?
+        switch microphoneSelection {
+        case MicrophoneMode.automatic.rawValue: mode = .automatic
+        case MicrophoneMode.system.rawValue: mode = .system
+        default: mode = .preferred; preferredUID = microphoneSelection
+        }
+        let choice = MicrophoneChoice.choose(devices, defaultID: defaultID, mode: mode, preferredUID: preferredUID)
+        return (choice, devices.first { $0.id == defaultID })
+    }
+    func refreshMicrophones() {
+        let devices = AudioDevices.inputs()
+        if devices != microphones { microphones = devices }
+        let (choice, system) = chosenMicrophone()
+        let used = choice ?? system
+        var status = "Micrófono: \(used?.name ?? "el del sistema")"
+        if choice != nil, let system, system.isBluetooth, choice?.id != system.id {
+            status += " (se evitan los auriculares Bluetooth «\(system.name)»)"
+        } else if let used, used.isBluetooth {
+            status += " · Bluetooth: baja la calidad y puede cortar el dictado"
+        }
+        if status != microphoneStatus { microphoneStatus = status }
     }
     func requestAccessibility() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -277,12 +311,13 @@ private final class IndicatorPanel: NSPanel {
             insertionStatus = "Dictado dentro de la app. El resultado también se guarda aquí."
         }
         engine.detectQuestions = questionsByIntonation
+        let inputDevice = chosenMicrophone().device?.id
         phase = .recording
         starting = true
         indicator.show("Dictando")
         Task { [weak self] in
             do {
-                try await engine.start(onText: { [weak self] value in
+                try await engine.start(inputDevice: inputDevice, onText: { [weak self] value in
                     guard let self, self.generation == token,
                           self.phase == .recording || self.phase == .finishing else { return }
                     let corrected = ExplicitCorrections.apply(value, corrections: self.corrections)
@@ -355,7 +390,7 @@ private final class IndicatorPanel: NSPanel {
                 self.insertionStatus = outcome.message
                 if !outcome.inserted { self.message = outcome.message }
             } else {
-                self.message = active.lastError ?? "No se ha reconocido voz. Comprueba el micrófono y vuelve a mantener el atajo."
+                self.message = active.lastError ?? "No se ha reconocido voz. Comprueba el micrófono (\(self.microphoneStatus)) y vuelve a mantener el atajo."
             }
             self.engine = nil
             self.phase = .preparing
@@ -393,10 +428,9 @@ private final class IndicatorPanel: NSPanel {
         if !busy { engine?.cancel(); engine = nil; preparing?.cancel(); preparing = nil; prepare() }
     }
     private func audioConfigurationChanged() {
-        if phase == .recording {
-            message = "El micrófono ha cambiado. Se conserva lo reconocido; vuelve a mantener el atajo."
-            stop()
-        } else if phase == .ready { recoverAfterWake() }
+        // Durante un dictado lo gestiona el propio motor (termina con lo reconocido).
+        refreshMicrophones()
+        if phase == .ready { recoverAfterWake() }
     }
     func copy() { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
     func startDictionarySync() {
@@ -567,6 +601,19 @@ struct MainView: View {
             Text(model.insertionStatus).font(.callout).foregroundStyle(.secondary)
             Toggle("Revisar puntuación y ortografía con IA local antes de pegar (máx. 1,2 s)", isOn: $model.polish).disabled(model.busy)
             Toggle("Detectar preguntas por la entonación (tono que sube al final → ¿…?)", isOn: $model.questionsByIntonation).disabled(model.busy)
+            HStack {
+                Picker("Micrófono", selection: $model.microphoneSelection) {
+                    Text("Automático (evita auriculares Bluetooth)").tag(MicrophoneMode.automatic.rawValue)
+                    Text("El que tenga macOS seleccionado").tag(MicrophoneMode.system.rawValue)
+                    if !model.microphones.isEmpty { Divider() }
+                    ForEach(model.microphones, id: \.uid) { device in
+                        Text("Siempre: \(device.name)\(device.isBluetooth ? " (Bluetooth)" : "")").tag(device.uid)
+                    }
+                }
+                .frame(maxWidth: 460)
+                .disabled(model.busy)
+            }
+            Text(model.microphoneStatus).font(.caption).foregroundStyle(.secondary)
             Text(model.polishStatus).font(.caption).foregroundStyle(.secondary)
             Divider()
             HStack {
