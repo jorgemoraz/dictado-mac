@@ -29,6 +29,41 @@ fail() {
   exit 1
 }
 
+# La app lanza el instalador como hijo suyo, dentro de su propio servicio de launchd: al
+# reinstalar ese servicio («launchctl bootout»), launchd mataba también al instalador a medias.
+# Por eso, en modo automático, el instalador se relanza como servicio aparte y la app queda fuera.
+UPDATER_LABEL="es.jorge.dictadomac.updater"
+if [[ "$MODE" == "--auto" && -z "${DM_DETACHED:-}" && "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+  SELF="$SUPPORT/instalar-auto.sh"
+  UPDATER_PLIST="$SUPPORT/$UPDATER_LABEL.plist"
+  if curl -fsSL "https://raw.githubusercontent.com/$REPO/$SHA/instalar.sh" -o "$SELF"; then
+    cat > "$UPDATER_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$UPDATER_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$SELF</string><string>--auto</string><string>$SHA</string></array>
+  <key>EnvironmentVariables</key><dict><key>DM_DETACHED</key><string>1</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/DictadoMac-update.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/DictadoMac-update.log</string>
+</dict>
+</plist>
+EOF
+    launchctl bootout "$DOMAIN/$UPDATER_LABEL" 2>/dev/null || true
+    if launchctl bootstrap "$DOMAIN" "$UPDATER_PLIST"; then
+      say "Instalador relanzado fuera de la app (${SHA:0:7})."
+      exit 0
+    fi
+  fi
+  say "No se ha podido separar el instalador de la app; se sigue aquí."
+fi
+# Que una señal de launchd no deje la instalación a medias.
+trap '' HUP TERM
+
 if [[ "$MODE" == "desinstalar" ]]; then
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   pkill -x "$BIN" 2>/dev/null || true
