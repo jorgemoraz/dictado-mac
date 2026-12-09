@@ -137,19 +137,29 @@ NEW_PLIST="$(cat <<EOF
 EOF
 )"
 
-if [[ "$MODE" == "--auto" && -f "$AGENT" && "$(cat "$AGENT")" == "$NEW_PLIST" ]]; then
-  # La copia en marcha conserva su ejecutable; kickstart la reinicia con la nueva.
-  rm -rf "$DEST" && ditto "build/DictadoMac.app" "$DEST" || fail "No se ha podido copiar la app."
-  launchctl kickstart -k "$DOMAIN/$LABEL" >/dev/null 2>&1 || open -g "$DEST" --args --autostart
-else
-  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-  pkill -x "$BIN" 2>/dev/null || true
-  sleep 1
-  if [[ -d "$DEST" && ! -d "$SUPPORT/anterior.app" ]]; then ditto "$DEST" "$SUPPORT/anterior.app"; fi
-  rm -rf "$DEST" && ditto "build/DictadoMac.app" "$DEST" || fail "No se ha podido copiar la app."
-  printf '%s\n' "$NEW_PLIST" > "$AGENT"
-  launchctl bootstrap "$DOMAIN" "$AGENT" || open "$DEST"
+# Reinstalar el servicio en vez de «launchctl kickstart»: en macOS 26 un servicio cargado al
+# iniciar sesión queda atado a la huella exacta del ejecutable (restricción de arranque de
+# Background Task Management). Sin certificado de desarrollador de Apple, cada versión nueva
+# tiene otra huella y el sistema la mata al arrancar («Launch Constraint Violation»).
+# Un servicio cargado con «launchctl bootstrap» no lleva esa restricción.
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+pkill -x "$BIN" 2>/dev/null || true
+for _ in $(seq 1 20); do pgrep -x "$BIN" >/dev/null || break; sleep 0.5; done
+pkill -9 -x "$BIN" 2>/dev/null || true
+if [[ -d "$DEST" && ! -d "$SUPPORT/anterior.app" ]]; then ditto "$DEST" "$SUPPORT/anterior.app"; fi
+rm -rf "$DEST" && ditto "build/DictadoMac.app" "$DEST" || fail "No se ha podido copiar la app."
+printf '%s\n' "$NEW_PLIST" > "$AGENT"
+launchctl bootstrap "$DOMAIN" "$AGENT" 2>/dev/null || true
+
+# Comprobar que la versión nueva está de verdad en marcha; si el servicio no la arranca, abrirla directamente.
+STARTED=0
+for _ in $(seq 1 20); do pgrep -x "$BIN" >/dev/null && { STARTED=1; break; }; sleep 0.5; done
+if (( STARTED == 0 )); then
+  say "El servicio no ha arrancado la app; se abre directamente."
+  open -g "$DEST" --args --autostart
+  for _ in $(seq 1 20); do pgrep -x "$BIN" >/dev/null && { STARTED=1; break; }; sleep 0.5; done
 fi
+(( STARTED == 1 )) || say "AVISO: Dictado Mac no se ha abierto; se abrirá al iniciar sesión."
 
 echo "$SHA" > "$SUPPORT/version"
 rm -f "$SUPPORT/failed"

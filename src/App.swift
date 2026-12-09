@@ -678,6 +678,13 @@ private final class InstanceLock {
     private var statusItem: NSStatusItem?
     private var mainWindow: NSWindow?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Una sola copia: la que se acaba de abrir (p. ej. tras una actualización) cierra las anteriores,
+        // para que nunca haya dos escuchando los mismos atajos.
+        let current = NSRunningApplication.current
+        for other in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "es.jorge.dictadomac")
+        where other.processIdentifier != current.processIdentifier {
+            if !other.terminate() { other.forceTerminate() }
+        }
         let menuBar = NSMenu()
         let applicationItem = NSMenuItem()
         menuBar.addItem(applicationItem)
